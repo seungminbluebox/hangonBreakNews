@@ -208,6 +208,9 @@ class GeminiGenerateContentTests(unittest.TestCase):
             (Mock(status_code=200, json=Mock(return_value={
                 "choices": [{"finish_reason": "length", "message": {"content": "[{"}}]})),
              ("output_truncated", 200)),
+            (Mock(status_code=200, json=Mock(return_value={
+                "error": {"code": 503, "message": "secret-upstream-detail"}})),
+             ("http_error", 503)),
         )
         for outcome, expected in cases:
             with self.subTest(expected=expected):
@@ -220,6 +223,200 @@ class GeminiGenerateContentTests(unittest.TestCase):
                     gemini_generate_content("select news", model_name="gemini-3.1-flash-lite",
                                             api_key="gemini-test-key")
                 self.assertEqual((raised.exception.reason, raised.exception.status_code), expected)
+
+
+class BreakingLlmProviderToggleTests(unittest.TestCase):
+    def test_resolve_provider_defaults_to_auto_and_rejects_unknown_values(self):
+        from llm_helper import resolve_llm_provider, resolve_llm_route
+
+        self.assertEqual(resolve_llm_provider({}), "auto")
+        self.assertEqual(resolve_llm_provider({"BREAKING_LLM_PROVIDER": ""}), "auto")
+        self.assertEqual(resolve_llm_provider({"BREAKING_LLM_PROVIDER": "   "}), "auto")
+        self.assertEqual(resolve_llm_provider({"BREAKING_LLM_PROVIDER": "AUTO"}), "auto")
+        self.assertEqual(resolve_llm_provider({"BREAKING_LLM_PROVIDER": " OpenRouter "}), "openrouter")
+        self.assertEqual(resolve_llm_provider({"BREAKING_LLM_PROVIDER": "GEMINI"}), "gemini")
+
+        for invalid in ("anthropic", "openai", "gemini-paid", "true", "invalid"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "BREAKING_LLM_PROVIDER"):
+                    resolve_llm_provider({"BREAKING_LLM_PROVIDER": invalid})
+                with self.assertRaisesRegex(ValueError, "BREAKING_LLM_PROVIDER"):
+                    resolve_llm_route({"BREAKING_LLM_PROVIDER": invalid})
+
+    def test_auto_route_preserves_1b1f883_and_does_not_enable_paid_gemini_key_implicitly(self):
+        from llm_helper import resolve_llm_route
+
+        # Paid GEMINI_API_KEY alone does NOT switch auto mode to paid Gemini.
+        route_paid_only = resolve_llm_route({"GEMINI_API_KEY": "paid-secret"})
+        self.assertEqual(route_paid_only.provider, "auto")
+        self.assertIsNone(route_paid_only.gemini_api_key)
+        self.assertEqual(route_paid_only.gemini_models, ())
+        self.assertTrue(route_paid_only.use_openrouter_fallback)
+
+        # GNEWS_GEMINI_API_KEY keeps exact 1b1f883 model order + OpenRouter fallback.
+        route_free = resolve_llm_route({"GNEWS_GEMINI_API_KEY": "free-secret"})
+        self.assertEqual(route_free.provider, "auto")
+        self.assertEqual(route_free.gemini_api_key, "free-secret")
+        self.assertEqual(
+            route_free.gemini_models,
+            ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
+        )
+        self.assertTrue(route_free.use_openrouter_fallback)
+        self.assertNotIn("free-secret", repr(route_free))
+
+    def test_gemini_route_prefers_gemini_api_key_with_gnews_fallback_and_model_overrides(self):
+        from llm_helper import resolve_llm_route
+
+        route_both = resolve_llm_route({
+            "BREAKING_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "paid-gemini-secret",
+            "GNEWS_GEMINI_API_KEY": "free-gemini-secret",
+        })
+        self.assertEqual(route_both.provider, "gemini")
+        self.assertEqual(route_both.gemini_api_key, "paid-gemini-secret")
+        self.assertEqual(
+            route_both.gemini_models,
+            ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+        )
+        self.assertFalse(route_both.use_openrouter_fallback)
+        self.assertNotIn("paid-gemini-secret", repr(route_both))
+
+        route_fallback_key = resolve_llm_route({
+            "BREAKING_LLM_PROVIDER": "gemini",
+            "GNEWS_GEMINI_API_KEY": "free-gemini-secret",
+            "GEMINI_MODEL_BREAKING_NEWS": "gemini-3.5-flash-lite-custom",
+            "GEMINI_BACKUP_MODEL_BREAKING_NEWS": "gemini-3.1-flash-lite-custom",
+        })
+        self.assertEqual(route_fallback_key.gemini_api_key, "free-gemini-secret")
+        self.assertEqual(
+            route_fallback_key.gemini_models,
+            ("gemini-3.5-flash-lite-custom", "gemini-3.1-flash-lite-custom"),
+        )
+
+    @patch("llm_helper.requests.post")
+    def test_safe_generate_content_gemini_mode_calls_gemini_and_bypasses_openrouter_budget(self, post):
+        from llm_helper import GEMINI_CHAT_URL
+
+        post.return_value = Mock(status_code=200, json=Mock(return_value={
+            "model": "gemini-3.5-flash-lite",
+            "choices": [{"finish_reason": "stop", "message": {"content": '[{"ok": true}]'}}],
+        }))
+        budget = Mock()
+        env = {
+            "BREAKING_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "paid-gemini-secret",
+            "OPENROUTER_API_KEY": "openrouter-unused-secret",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            result = safe_generate_content("select news", max_retries=2, request_budget=budget)
+
+        self.assertEqual(result.text, '[{"ok": true}]')
+        self.assertEqual(post.call_args.args[0], GEMINI_CHAT_URL)
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer paid-gemini-secret",
+        )
+        budget.reserve.assert_not_called()
+        budget.record_rate_limit.assert_not_called()
+
+    @patch("llm_helper.time.sleep")
+    @patch("llm_helper.requests.post")
+    def test_safe_generate_content_gemini_mode_retries_backup_model_and_falls_back_key(self, post, sleep):
+        from llm_helper import GEMINI_CHAT_URL
+
+        post.side_effect = [
+            Mock(status_code=503),
+            Mock(status_code=200, json=Mock(return_value={
+                "model": "gemini-3.1-flash-lite",
+                "choices": [{"finish_reason": "stop", "message": {"content": "[]"}}],
+            })),
+        ]
+        env = {
+            "BREAKING_LLM_PROVIDER": "gemini",
+            "GNEWS_GEMINI_API_KEY": "gnews-gemini-secret",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            result = safe_generate_content("select news", max_retries=2)
+
+        self.assertEqual(result.text, "[]")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].args[0], GEMINI_CHAT_URL)
+        self.assertEqual(post.call_args_list[0].kwargs["json"]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(
+            post.call_args_list[0].kwargs["headers"]["Authorization"],
+            "Bearer gnews-gemini-secret",
+        )
+        sleep.assert_called_once()
+
+    @patch("llm_helper.requests.post")
+    def test_safe_generate_content_gemini_mode_custom_model_env_and_failure_contract(self, post):
+        post.return_value = Mock(status_code=429)
+        env = {
+            "BREAKING_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "paid-gemini-secret",
+            "GEMINI_MODEL_BREAKING_NEWS": "gemini-3.5-custom",
+            "GEMINI_BACKUP_MODEL_BREAKING_NEWS": "gemini-3.1-custom",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            result = safe_generate_content("select news", max_retries=1)
+        self.assertIsNone(result)
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "gemini-3.5-custom")
+
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(AIRequestError) as raised:
+                safe_generate_content("select news", max_retries=1, raise_on_failure=True)
+        self.assertEqual((raised.exception.reason, raised.exception.status_code), ("http_error", 429))
+
+    @patch("llm_helper.requests.post")
+    def test_safe_generate_content_openrouter_mode_ignores_gemini_keys_and_uses_budget(self, post):
+        response = Mock(status_code=200, headers={})
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"choices": [{"message": {"content": "[]"}}]}
+        post.return_value = response
+        budget = Mock()
+        env = {
+            "BREAKING_LLM_PROVIDER": "openrouter",
+            "OPENROUTER_API_KEY": "openrouter-secret",
+            "GEMINI_API_KEY": "paid-gemini-secret",
+            "GNEWS_GEMINI_API_KEY": "free-gemini-secret",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            result = safe_generate_content("select news", max_retries=1, request_budget=budget)
+
+        self.assertEqual(result.text, "[]")
+        self.assertEqual(post.call_args.args[0], "https://openrouter.ai/api/v1/chat/completions")
+        budget.reserve.assert_called_once_with("openrouter/free")
+
+    def test_safe_generate_content_fails_closed_on_unknown_provider_or_missing_gemini_key(self):
+        with patch.dict(os.environ, {"BREAKING_LLM_PROVIDER": "bogus"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "BREAKING_LLM_PROVIDER"):
+                safe_generate_content("select news", max_retries=1)
+        with patch.dict(os.environ, {"BREAKING_LLM_PROVIDER": "gemini"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY"):
+                safe_generate_content("select news", max_retries=1)
+
+    @patch("llm_helper.requests.post")
+    def test_gemini_diagnostics_never_leak_api_keys_or_prompt(self, post):
+        secret_key = "AIzaSySyntheticPrivateSecretKey999"
+        post.return_value = Mock(status_code=200, json=Mock(return_value={
+            "model": f"models/gemini-3.5-flash-lite",
+            "choices": [{"finish_reason": "stop", "message": {"content": "[]"}}],
+            "usage": {"completion_tokens": 12},
+        }))
+        with patch.dict(
+            os.environ,
+            {"BREAKING_LLM_PROVIDER": "gemini", "GEMINI_API_KEY": secret_key},
+            clear=True,
+        ), self.assertLogs("hangon.cycle", level="INFO") as captured:
+            safe_generate_content("PRIVATE_PROMPT_TEXT", max_retries=1)
+
+        logs = "\n".join(captured.output)
+        self.assertIn("requested_model=google/gemini-3.5-flash-lite", logs)
+        self.assertIn("response_model=google/gemini-3.5-flash-lite", logs)
+        self.assertNotIn(secret_key, logs)
+        self.assertNotIn("PRIVATE_PROMPT_TEXT", logs)
 
 
 if __name__ == "__main__":

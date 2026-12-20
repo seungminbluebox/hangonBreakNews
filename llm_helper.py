@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 import os
 import time
 import random
@@ -77,6 +78,180 @@ class DummyResponse:
 GEMINI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 JSON_ONLY_SUFFIX = "\n\n(IMPORTANT: 응답은 반드시 마크다운 백틱(```json) 없이 순수한 JSON 리스트([...]) 텍스트로만 반환하세요. 어떠한 설명, 사고 과정(Thought), 도입부 문구도 절대 포함하지 마세요. 바로 [ 로 시작해서 ] 로 끝나야 합니다.)"
 
+BREAKING_LLM_PROVIDER_ENV = "BREAKING_LLM_PROVIDER"
+VALID_LLM_PROVIDERS = frozenset({"auto", "openrouter", "gemini"})
+
+GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+GNEWS_GEMINI_API_KEY_ENV = "GNEWS_GEMINI_API_KEY"
+GEMINI_MODEL_ENV = "GEMINI_MODEL_BREAKING_NEWS"
+GEMINI_BACKUP_MODEL_ENV = "GEMINI_BACKUP_MODEL_BREAKING_NEWS"
+GNEWS_GEMINI_MODELS_ENV = "GNEWS_GEMINI_MODELS"
+
+DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_BACKUP_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_AUTO_GEMINI_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
+
+
+@dataclass(frozen=True)
+class LLMRouteConfig:
+    """Resolved LLM provider route; secrets are excluded from repr()."""
+
+    provider: str
+    gemini_models: tuple[str, ...] = ()
+    gemini_api_key: str | None = field(default=None, repr=False)
+    use_openrouter_fallback: bool = True
+
+
+def _clean_env_value(environment, name):
+    value = environment.get(name)
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def resolve_llm_provider(environment=None, *, provider=None):
+    """Resolve BREAKING_LLM_PROVIDER ('auto' | 'openrouter' | 'gemini'), failing closed on unknown values."""
+    env = os.environ if environment is None else environment
+    raw = env.get(BREAKING_LLM_PROVIDER_ENV) if provider is None else provider
+    if raw is None:
+        return "auto"
+    if not isinstance(raw, str):
+        raise ValueError(
+            "Invalid BREAKING_LLM_PROVIDER: expected 'auto', 'openrouter', or 'gemini'."
+        )
+    normalized = raw.strip().lower()
+    if not normalized:
+        return "auto"
+    if normalized not in VALID_LLM_PROVIDERS:
+        raise ValueError(
+            "Invalid BREAKING_LLM_PROVIDER: expected 'auto', 'openrouter', or 'gemini'."
+        )
+    return normalized
+
+
+def resolve_gemini_api_key(environment=None, *, include_paid_key=True):
+    """Resolve the Gemini API key. In paid/direct mode GEMINI_API_KEY takes precedence over GNEWS_GEMINI_API_KEY."""
+    env = os.environ if environment is None else environment
+    if include_paid_key:
+        return _clean_env_value(env, GEMINI_API_KEY_ENV) or _clean_env_value(
+            env, GNEWS_GEMINI_API_KEY_ENV
+        )
+    return _clean_env_value(env, GNEWS_GEMINI_API_KEY_ENV)
+
+
+def resolve_gemini_models(
+    environment=None,
+    *,
+    provider="gemini",
+    model_name=None,
+    backup_model_name=None,
+    default_auto_models=DEFAULT_AUTO_GEMINI_MODELS,
+):
+    """Resolve ordered Gemini models for the active provider mode."""
+    env = os.environ if environment is None else environment
+    resolved_provider = resolve_llm_provider(env, provider=provider)
+    if resolved_provider == "openrouter":
+        return ()
+    if resolved_provider == "gemini":
+        primary = (
+            (model_name.strip() if isinstance(model_name, str) and model_name.strip() else None)
+            or _clean_env_value(env, GEMINI_MODEL_ENV)
+            or DEFAULT_GEMINI_PRIMARY_MODEL
+        )
+        backup = (
+            (
+                backup_model_name.strip()
+                if isinstance(backup_model_name, str) and backup_model_name.strip()
+                else None
+            )
+            or _clean_env_value(env, GEMINI_BACKUP_MODEL_ENV)
+            or DEFAULT_GEMINI_BACKUP_MODEL
+        )
+        return tuple(dict.fromkeys((primary, backup)))
+    raw_models = env.get(GNEWS_GEMINI_MODELS_ENV)
+    if raw_models is None:
+        return tuple(default_auto_models)
+    return tuple(name.strip() for name in str(raw_models).split(",") if name.strip())
+
+
+def resolve_llm_route(
+    environment=None,
+    *,
+    provider=None,
+    default_auto_gemini_models=DEFAULT_AUTO_GEMINI_MODELS,
+):
+    """Build the unified provider routing decision shared by all trackers."""
+    env = os.environ if environment is None else environment
+    resolved_provider = resolve_llm_provider(env, provider=provider)
+    if resolved_provider == "openrouter":
+        return LLMRouteConfig(
+            provider="openrouter",
+            gemini_models=(),
+            gemini_api_key=None,
+            use_openrouter_fallback=True,
+        )
+    if resolved_provider == "gemini":
+        api_key = resolve_gemini_api_key(env, include_paid_key=True)
+        models = resolve_gemini_models(env, provider="gemini")
+        return LLMRouteConfig(
+            provider="gemini",
+            gemini_models=models,
+            gemini_api_key=api_key,
+            use_openrouter_fallback=False,
+        )
+    # Default/auto preserves 1b1f883 behavior: free GNEWS_GEMINI_API_KEY first, then OpenRouter free router.
+    api_key = resolve_gemini_api_key(env, include_paid_key=False)
+    models = (
+        resolve_gemini_models(
+            env,
+            provider="auto",
+            default_auto_models=default_auto_gemini_models,
+        )
+        if api_key
+        else ()
+    )
+    return LLMRouteConfig(
+        provider="auto",
+        gemini_models=models,
+        gemini_api_key=api_key,
+        use_openrouter_fallback=True,
+    )
+
+
+def validate_llm_configuration(environment=None, *, provider=None):
+    """Fail-closed startup check for provider toggle and required API key."""
+    env = os.environ if environment is None else environment
+    route = resolve_llm_route(env, provider=provider)
+    if route.provider == "gemini":
+        if not route.gemini_api_key:
+            raise ValueError(
+                "GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY)가 환경변수에 등록되지 않았습니다."
+            )
+    elif not _clean_env_value(env, "OPENROUTER_API_KEY"):
+        raise ValueError("OPENROUTER_API_KEY가 환경변수에 등록되지 않았습니다.")
+    return route
+
+
+def _normalize_google_model_id(value):
+    if not isinstance(value, str):
+        return None
+    for prefix in ("google/", "models/"):
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    return f"google/{value}"
+
+
+def _safe_model_log_label(value):
+    if (
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", value)
+        and not value.startswith(("AIza", "sk-", "Bearer"))
+    ):
+        return value
+    return "unknown"
+
 
 def _extract_json_payload(text):
     """사고 과정이나 마크다운이 섞여 있어도 JSON 부분만 꺼낸다."""
@@ -124,6 +299,10 @@ def gemini_generate_content(
     max_tokens=2000,
 ):
     """One call to Google AI Studio's OpenAI-compatible endpoint; any failure raises AIRequestError."""
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY)가 환경변수에 등록되지 않았습니다.")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError("max_tokens must be a positive integer")
     data = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt_text + JSON_ONLY_SUFFIX}],
@@ -136,7 +315,7 @@ def gemini_generate_content(
     try:
         res = requests.post(
             GEMINI_CHAT_URL,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"},
             json=data,
             timeout=request_timeout,
         )
@@ -144,19 +323,30 @@ def gemini_generate_content(
         raise AIRequestError("timeout")
     except requests.exceptions.RequestException:
         raise AIRequestError("network_error")
+    except Exception:
+        raise AIRequestError("unexpected_error")
     status_code = getattr(res, "status_code", None)
-    if not isinstance(status_code, int) or status_code >= 400:
-        raise AIRequestError("http_error", status_code)
+    if isinstance(status_code, bool) or not isinstance(status_code, int) or status_code >= 400:
+        raise AIRequestError("http_error", None if isinstance(status_code, bool) else status_code)
     try:
         envelope = res.json()
     except ValueError:
         raise AIRequestError("invalid_json", status_code)
     if not isinstance(envelope, dict):
         raise AIRequestError("schema_error", status_code)
+    if "error" in envelope:
+        error_value = envelope["error"]
+        error_code = error_value.get("code") if isinstance(error_value, dict) else None
+        safe_code = (
+            error_code
+            if isinstance(error_code, int) and not isinstance(error_code, bool)
+            else status_code
+        )
+        raise AIRequestError("http_error", safe_code)
     answered = envelope.get("model")
     log_event("ai_response_metadata", **_response_diagnostics(
-        {**envelope, "model": f"google/{answered}" if isinstance(answered, str) else None},
-        f"google/{model_name}",
+        {**envelope, "model": _normalize_google_model_id(answered)},
+        _normalize_google_model_id(model_name),
         max_tokens,
     ))
     try:
@@ -208,6 +398,77 @@ def _clear_blocked_notices(request_budget):
     stale_keys = [key for key in _BLOCKED_NOTICE_KEYS if key[0] == path]
     _BLOCKED_NOTICE_KEYS.difference_update(stale_keys)
 
+def _safe_generate_gemini_content(
+    prompt_text,
+    max_retries=10,
+    *,
+    model_name=None,
+    backup_model_name=None,
+    response_format=None,
+    request_timeout=120,
+    max_tokens=2000,
+    raise_on_failure=False,
+    environment=None,
+):
+    """Direct Google Gemini broker that bypasses OpenRouter and its free-tier budget."""
+    env = os.environ if environment is None else environment
+    api_key = resolve_gemini_api_key(env, include_paid_key=True)
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY)가 환경변수에 등록되지 않았습니다."
+        )
+    models = resolve_gemini_models(
+        env,
+        provider="gemini",
+        model_name=model_name,
+        backup_model_name=backup_model_name,
+    )
+    primary_model = models[0]
+    backup_model = models[-1]
+    last_failure = ("unexpected_error", None)
+
+    for attempt in range(max_retries):
+        current_model = primary_model if attempt == 0 else backup_model
+        try:
+            return gemini_generate_content(
+                prompt_text,
+                model_name=current_model,
+                api_key=api_key,
+                response_format=response_format,
+                request_timeout=request_timeout,
+                max_tokens=max_tokens,
+            )
+        except AIRequestError as error:
+            last_failure = (error.reason, error.status_code)
+            if attempt < max_retries - 1:
+                record_retry()
+                if current_context() is None:
+                    log_event(
+                        "ai_retry",
+                        level=30,
+                        attempt=attempt + 1,
+                        max_attempts=max_retries,
+                        reason=error.reason,
+                        status_code=error.status_code,
+                    )
+                time.sleep(random.uniform(3, 8) * (attempt + 1))
+                continue
+            if raise_on_failure:
+                raise
+
+    if current_context() is None:
+        log_event(
+            "ai_failed",
+            level=40,
+            status="failed",
+            reason=last_failure[0],
+            status_code=last_failure[1],
+        )
+    if raise_on_failure:
+        raise AIRequestError(*last_failure)
+    return None
+
+
 def safe_generate_content(
     prompt_text,
     max_retries=10,
@@ -220,21 +481,40 @@ def safe_generate_content(
     request_budget=None,
     max_tokens=2000,
     raise_on_failure=False,
+    provider=None,
+    environment=None,
 ):
     """
-    OpenRouter API 브로커 (환경변수로 지정한 주/백업 모델)
+    공통 LLM 브로커: BREAKING_LLM_PROVIDER('auto' | 'openrouter' | 'gemini')에 따라 라우팅한다.
+    기본('auto') 및 'openrouter' 모드는 기존 OpenRouter + 무료 예산 보호 계약을 유지한다.
     """
-    # 환경 변수 및 설정
-    AI_MODEL_NAME = model_name or os.getenv("OPENROUTER_MODEL_NAME", "openrouter/free")#
-    BACKUP_MODEL_NAME = backup_model_name or os.getenv("OPENROUTER_BACKUP_MODEL", "openrouter/free")# google/gemini-2.5-flash-lite,nvidia/nemotron-3-super-120b-a12b:free
-    OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY가 환경변수에 등록되지 않았습니다.")
+    env = os.environ if environment is None else environment
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
         raise ValueError("max_tokens must be a positive integer")
 
-    request_budget = request_budget or OpenRouterBudget.from_environment()
+    resolved_provider = resolve_llm_provider(env, provider=provider)
+    if resolved_provider == "gemini":
+        return _safe_generate_gemini_content(
+            prompt_text,
+            max_retries=max_retries,
+            model_name=model_name,
+            backup_model_name=backup_model_name,
+            response_format=response_format,
+            request_timeout=request_timeout,
+            max_tokens=max_tokens,
+            raise_on_failure=raise_on_failure,
+            environment=env,
+        )
+
+    # 환경 변수 및 설정
+    AI_MODEL_NAME = model_name or env.get("OPENROUTER_MODEL_NAME", "openrouter/free")#
+    BACKUP_MODEL_NAME = backup_model_name or env.get("OPENROUTER_BACKUP_MODEL", "openrouter/free")# google/gemini-2.5-flash-lite,nvidia/nemotron-3-super-120b-a12b:free
+    OPENROUTER_API_KEY = _clean_env_value(env, "OPENROUTER_API_KEY")
+
+    if not OPENROUTER_API_KEY:
+        raise ValueError("OPENROUTER_API_KEY가 환경변수에 등록되지 않았습니다.")
+
+    request_budget = request_budget or OpenRouterBudget.from_environment(env)
         
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {

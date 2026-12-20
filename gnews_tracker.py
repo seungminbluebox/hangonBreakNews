@@ -812,33 +812,72 @@ class GNewsStageGenerator:
         summary_max_tokens,
         gemini_api_key=None,
         gemini_models=(),
+        provider="auto",
+        use_openrouter_fallback=True,
     ):
-        from llm_helper import gemini_generate_content, safe_generate_content
+        from llm_helper import (
+            gemini_generate_content,
+            resolve_llm_provider,
+            safe_generate_content,
+        )
 
+        self.provider = resolve_llm_provider(provider=provider)
         self._safe_generate_content = safe_generate_content
         self._gemini_generate_content = gemini_generate_content
-        # Free Google AI Studio models go first; the OpenRouter free router is the last resort.
-        self.gemini_models = tuple(gemini_models) if gemini_api_key else ()
-        self._gemini_api_key = gemini_api_key
+        if self.provider == "openrouter":
+            self.gemini_models = ()
+            self._gemini_api_key = None
+            self.use_openrouter_fallback = True
+        elif self.provider == "gemini":
+            normalized_key = gemini_api_key.strip() if isinstance(gemini_api_key, str) else ""
+            normalized_models = tuple(
+                name.strip() for name in gemini_models if isinstance(name, str) and name.strip()
+            )
+            if not normalized_key:
+                raise ValueError(
+                    "GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY) must be configured when BREAKING_LLM_PROVIDER=gemini."
+                )
+            if not normalized_models:
+                raise ValueError(
+                    "At least one Gemini model must be configured when BREAKING_LLM_PROVIDER=gemini."
+                )
+            self.gemini_models = normalized_models
+            self._gemini_api_key = normalized_key
+            self.use_openrouter_fallback = False
+        else:
+            # Default/auto preserves 1b1f883: free Google AI Studio models go first; OpenRouter free router is last resort.
+            self.gemini_models = tuple(gemini_models) if gemini_api_key else ()
+            self._gemini_api_key = gemini_api_key
+            self.use_openrouter_fallback = bool(use_openrouter_fallback)
+
         self.model_name = model_name
         self.backup_model_name = backup_model_name
         self.selection_max_tokens = selection_max_tokens
         self.summary_max_tokens = summary_max_tokens
-        self.func = safe_generate_content
-        self.keywords = {
-            "max_retries": 1,
-            "model_name": model_name,
-            "backup_model_name": backup_model_name,
-            "response_format": SELECTION_RESPONSE_FORMAT,
-            "provider_preferences": {
-                "require_parameters": True,
-                "allow_fallbacks": True,
-            },
-            "request_timeout": 60,
-        }
+        if self.provider == "gemini":
+            self.func = gemini_generate_content
+            self.keywords = {
+                "model_name": self.gemini_models[0],
+                "backup_model_name": self.gemini_models[-1],
+                "response_format": SELECTION_RESPONSE_FORMAT,
+                "request_timeout": 60,
+            }
+        else:
+            self.func = safe_generate_content
+            self.keywords = {
+                "max_retries": 1,
+                "model_name": model_name,
+                "backup_model_name": backup_model_name,
+                "response_format": SELECTION_RESPONSE_FORMAT,
+                "provider_preferences": {
+                    "require_parameters": True,
+                    "allow_fallbacks": True,
+                },
+                "request_timeout": 60,
+            }
 
     def __call__(self, prompt, *, stage="selection"):
-        from llm_helper import AIRequestError
+        from llm_helper import AIRequestError, _safe_model_log_label
 
         response_format = (
             SELECTION_RESPONSE_FORMAT if stage == "selection" else HEADLINE_RESPONSE_FORMAT
@@ -846,6 +885,7 @@ class GNewsStageGenerator:
         max_tokens = (
             self.selection_max_tokens if stage == "selection" else self.summary_max_tokens
         )
+        last_gemini_error = None
         for gemini_model in self.gemini_models:
             try:
                 return self._gemini_generate_content(
@@ -857,14 +897,19 @@ class GNewsStageGenerator:
                     max_tokens=max_tokens,
                 )
             except AIRequestError as error:
+                last_gemini_error = error
                 log_event(
                     "ai_route_failed",
                     level=30,
                     stage=stage,
-                    model=gemini_model,
+                    model=_safe_model_log_label(gemini_model),
                     reason=error.reason,
                     status_code=error.status_code,
                 )
+        if not self.use_openrouter_fallback:
+            if last_gemini_error is not None:
+                raise last_gemini_error
+            raise AIRequestError("unexpected_error")
         return self._safe_generate_content(
             prompt,
             max_retries=1,
@@ -878,18 +923,21 @@ class GNewsStageGenerator:
             request_timeout=60,
             max_tokens=max_tokens,
             raise_on_failure=True,
+            provider="openrouter",
         )
 
 
 def _build_generator(environment):
-    from llm_helper import safe_generate_content
+    from llm_helper import _safe_model_log_label, resolve_llm_route
 
-    model_name = environment.get("GNEWS_AI_MODEL_NAME", DEFAULT_GNEWS_AI_MODEL)
-    backup_model_name = environment.get(
-        "GNEWS_AI_BACKUP_MODEL", DEFAULT_GNEWS_AI_BACKUP_MODEL
+    route = resolve_llm_route(
+        environment,
+        default_auto_gemini_models=tuple(
+            name.strip()
+            for name in DEFAULT_GNEWS_GEMINI_MODELS.split(",")
+            if name.strip()
+        ),
     )
-    if not is_free_model(model_name) or not is_free_model(backup_model_name):
-        raise ValueError("GNews AI models must be free OpenRouter models.")
 
     def positive_int(name):
         value = int(environment.get(name, DEFAULT_GNEWS_MAX_TOKENS))
@@ -899,21 +947,58 @@ def _build_generator(environment):
 
     selection_max_tokens = positive_int("GNEWS_SELECTION_MAX_TOKENS")
     summary_max_tokens = positive_int("GNEWS_SUMMARY_MAX_TOKENS")
-    gemini_api_key = (environment.get("GNEWS_GEMINI_API_KEY") or "").strip() or None
-    gemini_models = tuple(
-        name.strip()
-        for name in environment.get("GNEWS_GEMINI_MODELS", DEFAULT_GNEWS_GEMINI_MODELS).split(",")
-        if name.strip()
+
+    if route.provider == "gemini":
+        if not route.gemini_api_key:
+            raise ValueError(
+                "GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY) must be configured when BREAKING_LLM_PROVIDER=gemini."
+            )
+        log_event(
+            "ai_route_config",
+            level=20,
+            provider="gemini",
+            gemini="enabled",
+            openrouter="disabled",
+            primary_model=_safe_model_log_label(route.gemini_models[0]),
+            backup_model=_safe_model_log_label(route.gemini_models[-1]),
+        )
+        return GNewsStageGenerator(
+            model_name=route.gemini_models[0],
+            backup_model_name=route.gemini_models[-1],
+            selection_max_tokens=selection_max_tokens,
+            summary_max_tokens=summary_max_tokens,
+            gemini_api_key=route.gemini_api_key,
+            gemini_models=route.gemini_models,
+            provider="gemini",
+            use_openrouter_fallback=False,
+        )
+
+    model_name = environment.get("GNEWS_AI_MODEL_NAME", DEFAULT_GNEWS_AI_MODEL)
+    backup_model_name = environment.get(
+        "GNEWS_AI_BACKUP_MODEL", DEFAULT_GNEWS_AI_BACKUP_MODEL
     )
-    if gemini_api_key is None:
+    if not is_free_model(model_name) or not is_free_model(backup_model_name):
+        raise ValueError("GNews AI models must be free OpenRouter models.")
+
+    if route.provider == "openrouter":
+        log_event(
+            "ai_route_config",
+            level=20,
+            provider="openrouter",
+            gemini="disabled",
+            reason="provider_openrouter",
+        )
+    elif route.gemini_api_key is None:
         log_event("ai_route_config", level=30, gemini="disabled", reason="missing_key")
     return GNewsStageGenerator(
         model_name=model_name,
         backup_model_name=backup_model_name,
         selection_max_tokens=selection_max_tokens,
         summary_max_tokens=summary_max_tokens,
-        gemini_api_key=gemini_api_key,
-        gemini_models=gemini_models,
+        gemini_api_key=route.gemini_api_key,
+        gemini_models=route.gemini_models,
+        provider=route.provider,
+        use_openrouter_fallback=route.use_openrouter_fallback,
     )
 
 
@@ -927,9 +1012,18 @@ def main(
     production_runner=run_production,
 ):
     """Validate configuration and run production by default."""
-    for key_name in ("GNEWS_API_KEY", "OPENROUTER_API_KEY"):
-        if not environment.get(key_name):
-            raise SystemExit(f"{key_name} is not configured.")
+    from llm_helper import resolve_llm_route
+
+    route = resolve_llm_route(environment)
+
+    if not (environment.get("GNEWS_API_KEY") or "").strip():
+        raise SystemExit("GNEWS_API_KEY is not configured.")
+    if route.provider == "gemini":
+        if not route.gemini_api_key:
+            raise SystemExit("GEMINI_API_KEY is not configured.")
+    else:
+        if not (environment.get("OPENROUTER_API_KEY") or "").strip():
+            raise SystemExit("OPENROUTER_API_KEY is not configured.")
 
     # ``runner`` is retained for callers of the earlier one-shot interface.
     if not dry_run and runner is None:

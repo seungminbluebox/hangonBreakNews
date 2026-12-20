@@ -33,7 +33,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-from llm_helper import safe_generate_content
+from llm_helper import safe_generate_content, validate_llm_configuration
 from news_pipeline import validate_legacy_headline
 
 # 감시할 뉴스 소스 (RSS) - 실시간 '속보' 전용 시스템으로 전면 교체
@@ -581,6 +581,7 @@ def save_and_notify(news_item):
         print(f"Error in save_and_notify: {e}")
 
 def main():
+    validate_llm_configuration()
     print("🎬 24/7 Breaking News Tracker is running...")
     
     while True:
