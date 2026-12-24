@@ -454,7 +454,8 @@ class GNewsStageRouteTests(unittest.TestCase):
         self.assertNotIn("free-gemini-secret", logs)
         self.assertNotIn("openrouter-secret", logs)
 
-    def test_provider_gemini_routes_directly_to_gemini_35_then_31_without_openrouter(self):
+    @patch("llm_helper.time.sleep", return_value=None)
+    def test_provider_gemini_routes_directly_to_gemini_35_then_31_without_openrouter(self, _sleep):
         from llm_helper import AIRequestError
 
         env = {
@@ -485,7 +486,8 @@ class GNewsStageRouteTests(unittest.TestCase):
         self.assertNotIn("paid-gemini-secret", logs)
         self.assertNotIn("free-gemini-secret", logs)
 
-    def test_provider_gemini_raises_ai_request_error_when_all_models_fail_without_openrouter_fallback(self):
+    @patch('llm_helper.time.sleep', return_value=None)
+    def test_provider_gemini_raises_ai_request_error_when_all_models_fail_without_openrouter_fallback(self, _sleep):
         from llm_helper import AIRequestError
 
         env = {
@@ -568,35 +570,15 @@ class GNewsStageRouteTests(unittest.TestCase):
             "raw_description": "The Federal Reserve cut its benchmark interest rate by 0.25%p on Wednesday.",
             "raw_content": "The Federal Reserve cut its benchmark interest rate by 0.25%p on Wednesday.",
         }
-        selection_reply = json.dumps([{
-            "temp_id": 0,
-            "source_ref": "article-0",
-            "importance_score": 9,
-            "category": "indicator",
-            "news_type": "official_announcement",
-            "selection_reason": "미국 기준금리 인하 결정",
-        }])
-        headline_reply = json.dumps([{
-            "temp_id": 0,
-            "source_ref": "article-0",
-            "title": "미 연준, 기준금리 0.25%p 인하",
-            "source_excerpt": "The Federal Reserve cut its benchmark interest rate by 0.25%p on Wednesday.",
-        }])
-        responses = [
-            Mock(status_code=200, json=Mock(return_value={
-                "model": "gemini-3.5-flash-lite",
-                "choices": [{"finish_reason": "stop", "message": {"content": selection_reply}}],
-            })),
-            Mock(status_code=200, json=Mock(return_value={
-                "model": "gemini-3.5-flash-lite",
-                "choices": [{"finish_reason": "stop", "message": {"content": headline_reply}}],
-            })),
-        ]
+        responses = [json.dumps([[0, 9, "indicator", "official", "impact"]]), json.dumps([
+            0, "미 연준, 기준금리 0.25%p 인하",
+            "The Federal Reserve cut its benchmark interest rate by 0.25%p on Wednesday.",
+        ])]
         env = {
             "BREAKING_LLM_PROVIDER": "gemini",
             "GEMINI_API_KEY": "paid-gemini-secret",
         }
-        with patch("llm_helper.requests.post", side_effect=responses) as post, patch(
+        with patch("gemini_budget.generate", side_effect=responses) as post, patch(
             "llm_helper.OpenRouterBudget.from_environment",
             side_effect=AssertionError("OpenRouter budget must not be touched in gemini mode"),
         ):
@@ -607,7 +589,7 @@ class GNewsStageRouteTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         self.assertTrue(
             all(
-                call.kwargs["json"]["model"] == "gemini-3.5-flash-lite"
+                call.kwargs["model"] == "gemini-3.5-flash-lite"
                 for call in post.call_args_list
             )
         )

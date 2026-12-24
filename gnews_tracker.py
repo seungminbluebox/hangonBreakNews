@@ -24,6 +24,8 @@ from news_pipeline import (
     SELECTION_RESPONSE_FORMAT,
     HEADLINE_RESPONSE_FORMAT,
     run_two_stage_pipeline,
+    evidence_id,
+    urgent_article,
 )
 from openrouter_budget import OpenRouterBudgetError, is_free_model
 from cycle_logging import cycle_scope, current_context, log_event
@@ -67,6 +69,56 @@ class TrackerState:
     evaluated_urls: dict[str, None] = field(default_factory=dict)
     quality_retry_counts: dict[str, int] = field(default_factory=dict)
     evaluated_limit: int = 5000
+    rejected: dict[str, tuple[str, datetime]] = field(default_factory=dict)
+    first_seen: dict[str, datetime] = field(default_factory=dict)
+    save_retry: dict[str, dict] = field(default_factory=dict)
+    pending_selections: dict[str, tuple[str, dict]] = field(default_factory=dict)
+
+    def enqueue(self, articles, now):
+        for url, (_, expiry) in list(self.rejected.items()):
+            if expiry <= now:
+                self.rejected.pop(url)
+        for article in articles:
+            url = article.get("original_url")
+            if not url or url in self.evaluated_urls:
+                continue
+            fingerprint = evidence_id(article)
+            previous = self.rejected.get(url)
+            if previous and previous[0] == fingerprint:
+                continue
+            changed = previous or (url in self.pending and evidence_id(self.pending[url]) != fingerprint)
+            self.rejected.pop(url, None)
+            if changed:
+                self.save_retry.pop(url, None)
+                self.pending_selections.pop(url, None)
+                self.first_seen[url] = now - timedelta(minutes=10)
+            self.pending[url] = article
+            self.first_seen.setdefault(url, now)
+        ready, waiting = {}, {}
+        for url, article in list(self.pending.items()):
+            age = _pending_age(article, now)
+            if age is not None and age > PENDING_EXPIRY:
+                self.complete(url)
+            elif urgent_article(article) or url in self.save_retry or url in self.pending_selections:
+                ready[url] = article
+            else:
+                waiting[url] = article
+        # Flush the entire ordinary queue together, including newer candidates
+        # from intervening ticks. Otherwise every cycle would just move by 10 min.
+        if any(now - self.first_seen[url] >= timedelta(minutes=10) for url in waiting):
+            ready.update(waiting)
+        return ready
+
+    def complete(self, url):
+        self.first_seen.pop(url, None)
+        self.pending.pop(url, None)
+        self.pending_selections.pop(url, None)
+        self.save_retry.pop(url, None)
+
+    def reject(self, url, now):
+        if url in self.pending:
+            self.rejected[url] = (evidence_id(self.pending[url]), now + timedelta(hours=24))
+        self.complete(url)
 
     def remember_evaluated(self, url: str) -> None:
         self.quality_retry_counts.pop(url, None)
@@ -459,7 +511,7 @@ def _run_simple_cycle(
     output=print,
     _stats=None,
 ):
-    """Process only the current fetch with one selection and one headline stage."""
+    """Process eligible articles with the provider-specific selection and headline stages."""
     defaults = {
         "fetched": 0,
         "candidates": 0,
@@ -479,7 +531,9 @@ def _run_simple_cycle(
     stats = _stats if _stats is not None else {}
     for key, value in defaults.items():
         stats.setdefault(key, value)
-    state.pending.clear()
+    direct = getattr(generator, "provider", None) == "gemini"
+    if not direct:
+        state.pending.clear()
     state.quality_retry_counts.clear()
     fetched_at = clock()
     try:
@@ -493,7 +547,7 @@ def _run_simple_cycle(
         log_event("gnews_fetch_failed", level=40, stage="fetch", error=type(error).__name__)
         return stats
     stats["fetched"] = len(fetched_articles)
-    articles_by_url = {
+    articles_by_url = state.enqueue(fetched_articles, fetched_at) if direct else {
         item.get("original_url"): item
         for item in fetched_articles
         if item.get("original_url") and item.get("original_url") not in state.evaluated_urls
@@ -517,16 +571,22 @@ def _run_simple_cycle(
         return stats
     for url in duplicate_urls:
         articles_by_url.pop(url, None)
+        state.complete(url)
         state.remember_evaluated(url)
     stats["duplicates"] = len(duplicate_urls)
-    candidates = list(articles_by_url.values())
-    filtered, excluded_urls = _filter_pipeline_candidates(candidates, state=state)
+    ready_saves = [state.save_retry[url] for url in articles_by_url if url in state.save_retry]
+    candidates = [item for url, item in articles_by_url.items() if url not in state.save_retry]
+    filtered, excluded_urls = _filter_pipeline_candidates(candidates, state=None if direct else state)
+    if direct:
+        for url in excluded_urls:
+            state.reject(url, fetched_at)
     stats["candidates"] = len(filtered)
     stats["rejected"] += len(excluded_urls)
-    if not filtered:
+    if not filtered and not ready_saves:
         return stats
     try:
-        result = run_two_stage_pipeline(filtered, generator, recent_news=recent_news)
+        stage_options = {"pending_selections": state.pending_selections} if direct else {}
+        result = run_two_stage_pipeline(filtered, generator, recent_news=recent_news, **stage_options)
     except OpenRouterBudgetError as error:
         if not stats.get("ai_blocked"):
             stats["ai_blocked"] += 1
@@ -543,7 +603,19 @@ def _run_simple_cycle(
             context.failure_reason = type(error).__name__
         return stats
     for url in result.evaluated_urls:
-        state.remember_evaluated(url)
+        if direct:
+            state.reject(url, fetched_at)
+        else:
+            state.remember_evaluated(url)
+    if direct:
+        result.selected[:0] = ready_saves
+        unresolved = {item["original_url"] for item in filtered} - result.evaluated_urls - {
+            item["original_url"] for item in result.selected}
+        overdue = [url for url in unresolved if fetched_at - state.first_seen[url] >= timedelta(minutes=15)]
+        if overdue:
+            log_event("news_unprocessed", level=30, count=len(overdue))
+            for url in overdue:
+                state.complete(url)
     stats["cut"] = len(result.cut_urls)
     stats["selected"] = len(result.selected)
     stats["quality_failed"] = getattr(result, "quality_failed", 0)
@@ -554,6 +626,8 @@ def _run_simple_cycle(
         context.set_stage("save")
     for item in result.selected:
         try:
+            if direct:
+                state.save_retry[item["original_url"]] = item
             normalized = item.copy()
             normalized["importance_score"] = normalize_importance(
                 normalized["importance_score"]
@@ -567,6 +641,7 @@ def _run_simple_cycle(
                 context.failure_reason = type(error).__name__
             log_event("db_insert_failed", level=40, stage="save", error=type(error).__name__)
             continue
+        state.complete(item["original_url"])
         state.remember_evaluated(item["original_url"])
         if not saved:
             stats["duplicates"] += 1
@@ -814,6 +889,7 @@ class GNewsStageGenerator:
         gemini_models=(),
         provider="auto",
         use_openrouter_fallback=True,
+        environment=None,
     ):
         from llm_helper import (
             gemini_generate_content,
@@ -822,6 +898,7 @@ class GNewsStageGenerator:
         )
 
         self.provider = resolve_llm_provider(provider=provider)
+        self.environment = os.environ if environment is None else environment
         self._safe_generate_content = safe_generate_content
         self._gemini_generate_content = gemini_generate_content
         if self.provider == "openrouter":
@@ -876,7 +953,7 @@ class GNewsStageGenerator:
                 "request_timeout": 60,
             }
 
-    def __call__(self, prompt, *, stage="selection"):
+    def __call__(self, prompt, *, stage="selection", **options):
         from llm_helper import AIRequestError, _safe_model_log_label
 
         response_format = (
@@ -885,6 +962,12 @@ class GNewsStageGenerator:
         max_tokens = (
             self.selection_max_tokens if stage == "selection" else self.summary_max_tokens
         )
+        if self.provider == "gemini":
+            from llm_helper import paid_gemini_request
+            return paid_gemini_request(
+                prompt, models=self.gemini_models, key=self._gemini_api_key, env=self.environment,
+                stage="select" if stage == "selection" else "headline", max_tokens=max_tokens, **options,
+            )
         last_gemini_error = None
         for gemini_model in self.gemini_models:
             try:
@@ -971,6 +1054,7 @@ def _build_generator(environment):
             gemini_models=route.gemini_models,
             provider="gemini",
             use_openrouter_fallback=False,
+            environment=environment,
         )
 
     model_name = environment.get("GNEWS_AI_MODEL_NAME", DEFAULT_GNEWS_AI_MODEL)

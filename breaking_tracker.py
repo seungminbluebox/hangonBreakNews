@@ -481,7 +481,7 @@ def perform_deep_analysis(candidates, recent_news_list):
 
     refined_items = []
     try:
-        response = safe_generate_content(prompt)
+        response = safe_generate_content(prompt, stage="headline")
         
         if not response:
             print("⚠️ 모든 기사 AI 분석 실패 (Rate limits 또는 모델 에러).")

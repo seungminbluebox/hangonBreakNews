@@ -106,7 +106,7 @@ class LegacyValidationTests(unittest.TestCase):
         namespace = {
             "is_market_open": lambda: True, "json": json,
             "validate_legacy_headline": news_pipeline.validate_legacy_headline,
-            "safe_generate_content": lambda prompt: SimpleNamespace(text=json.dumps([
+            "safe_generate_content": lambda prompt, *, stage: SimpleNamespace(text=json.dumps([
                 {"id": 0, "title": "잠비아 구리 광산 증설 승인", "content": content,
                  "importance_score": 8, "category": "corporate", "source_excerpt": raw_body}
             ])),

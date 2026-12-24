@@ -51,9 +51,9 @@ class BreakingTrackerConfigTests(unittest.TestCase):
         self.assertIsInstance(first_stmt.value.func, ast.Name)
         self.assertEqual(first_stmt.value.func.id, "validate_llm_configuration")
 
-    @patch("llm_helper.requests.post")
+    @patch("gemini_budget.generate")
     def test_breaking_tracker_filter_honors_gemini_provider_toggle_via_safe_generate_content(self, post):
-        from llm_helper import GEMINI_CHAT_URL, safe_generate_content
+        from llm_helper import safe_generate_content
 
         source_path = Path(__file__).resolve().parents[1] / "breaking_tracker.py"
         module = ast.parse(source_path.read_text(encoding="utf-8"))
@@ -61,20 +61,9 @@ class BreakingTrackerConfigTests(unittest.TestCase):
             node for node in module.body
             if isinstance(node, ast.FunctionDef) and node.name == "filter_breaking_news"
         )
-        post.return_value = Mock(status_code=200, json=Mock(return_value={
-            "model": "gemini-3.5-flash-lite",
-            "choices": [{
-                "finish_reason": "stop",
-                "message": {
-                    "content": json.dumps([{
-                        "temp_id": 0,
-                        "title": "미 연준, 기준금리 동결",
-                        "importance_score": 9,
-                        "category": "indicator",
-                    }])
-                },
-            }],
-        }))
+        post.return_value = json.dumps([{
+            "temp_id": 0, "title": "미 연준, 기준금리 동결", "importance_score": 9, "category": "indicator",
+        }])
         namespace = {
             "is_market_open": lambda: True,
             "json": json,
@@ -97,8 +86,8 @@ class BreakingTrackerConfigTests(unittest.TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["original_url"], "https://example.com/fed")
-        self.assertEqual(post.call_args.args[0], GEMINI_CHAT_URL)
-        self.assertEqual(post.call_args.kwargs["json"]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(post.call_args.kwargs["stage"], "select")
+        self.assertEqual(post.call_args.kwargs["model"], "gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

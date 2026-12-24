@@ -297,12 +297,18 @@ def gemini_generate_content(
     response_format=None,
     request_timeout=60,
     max_tokens=2000,
+    budget=None,
 ):
     """One call to Google AI Studio's OpenAI-compatible endpoint; any failure raises AIRequestError."""
     if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("GEMINI_API_KEY (or GNEWS_GEMINI_API_KEY)가 환경변수에 등록되지 않았습니다.")
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
         raise ValueError("max_tokens must be a positive integer")
+    if budget is not None:
+        from gemini_budget import generate
+        text = generate(prompt_text, key=api_key.strip(), model=model_name, max_tokens=max_tokens,
+                        timeout=request_timeout, **budget)
+        return DummyResponse(text, finish_reason="stop")
     data = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt_text + JSON_ONLY_SUFFIX}],
@@ -409,6 +415,7 @@ def _safe_generate_gemini_content(
     max_tokens=2000,
     raise_on_failure=False,
     environment=None,
+    stage="select",
 ):
     """Direct Google Gemini broker that bypasses OpenRouter and its free-tier budget."""
     env = os.environ if environment is None else environment
@@ -423,50 +430,44 @@ def _safe_generate_gemini_content(
         model_name=model_name,
         backup_model_name=backup_model_name,
     )
-    primary_model = models[0]
-    backup_model = models[-1]
-    last_failure = ("unexpected_error", None)
+    try:
+        return paid_gemini_request(prompt_text, models=models[:max_retries], key=api_key,
+                                    env=env, stage=stage, timeout=request_timeout, max_tokens=max_tokens)
+    except AIRequestError:
+        if raise_on_failure:
+            raise
+        return None
 
-    for attempt in range(max_retries):
-        current_model = primary_model if attempt == 0 else backup_model
+
+def paid_gemini_request(prompt, *, models, key, env, stage, timeout=60, max_tokens=2000,
+                        target=None, urgent=False, validate=None, schema=None):
+    from gemini_budget import digest, target_id
+
+    target = target or target_id([digest(prompt)])
+    for attempt, model in enumerate(models[:2], start=1):
         try:
-            return gemini_generate_content(
-                prompt_text,
-                model_name=current_model,
-                api_key=api_key,
-                response_format=response_format,
-                request_timeout=request_timeout,
-                max_tokens=max_tokens,
+            answer = gemini_generate_content(
+                prompt, api_key=key, model_name=model, request_timeout=timeout, max_tokens=max_tokens,
+                budget=dict(env=env, stage=stage, urgent=urgent, target=target, attempt=attempt, schema=schema),
             )
+            if validate is None:
+                return answer
+            try:
+                return validate(json.loads(answer.text))
+            except (ValueError, TypeError, KeyError, IndexError):
+                raise AIRequestError("schema_error") from None
         except AIRequestError as error:
-            last_failure = (error.reason, error.status_code)
-            if attempt < max_retries - 1:
-                record_retry()
-                if current_context() is None:
-                    log_event(
-                        "ai_retry",
-                        level=30,
-                        attempt=attempt + 1,
-                        max_attempts=max_retries,
-                        reason=error.reason,
-                        status_code=error.status_code,
-                    )
-                time.sleep(random.uniform(3, 8) * (attempt + 1))
-                continue
-            if raise_on_failure:
+            code = error.status_code
+            delay = getattr(error, "retry_after", 15 if code != 429 else None)
+            retryable = (error.reason in ("timeout", "network_error", "schema_error", "invalid_json",
+                                          "empty_response", "output_truncated")
+                         or code in (429, 500, 502, 503, 504))
+            if attempt != 1 or len(models) < 2 or not retryable or delay is None or delay > 60:
                 raise
-
-    if current_context() is None:
-        log_event(
-            "ai_failed",
-            level=40,
-            status="failed",
-            reason=last_failure[0],
-            status_code=last_failure[1],
-        )
-    if raise_on_failure:
-        raise AIRequestError(*last_failure)
-    return None
+            log_event("ai_retry", level=30, stage=stage, attempt=2, reason=error.reason, status_code=code)
+            record_retry()
+            time.sleep(max(15, delay))
+    raise AIRequestError("unexpected_error")
 
 
 def safe_generate_content(
@@ -483,6 +484,7 @@ def safe_generate_content(
     raise_on_failure=False,
     provider=None,
     environment=None,
+    stage="select",
 ):
     """
     공통 LLM 브로커: BREAKING_LLM_PROVIDER('auto' | 'openrouter' | 'gemini')에 따라 라우팅한다.
@@ -504,6 +506,7 @@ def safe_generate_content(
             max_tokens=max_tokens,
             raise_on_failure=raise_on_failure,
             environment=env,
+            stage=stage,
         )
 
     # 환경 변수 및 설정
